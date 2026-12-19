@@ -44,6 +44,9 @@ def load_all(sig: tuple):
         df["Section"] = df["Section"].fillna("").astype(str)
         df["Type"] = (df["Type"] if "Type" in df.columns else pd.Series("Uncategorized", index=df.index))
         df["Type"] = df["Type"].fillna("Uncategorized").astype(str).str.strip().replace("", "Uncategorized")
+        if "Subcategory" not in df.columns:
+            df["Subcategory"] = ""
+        df["Subcategory"] = df["Subcategory"].fillna("").astype(str).str.strip()
         if "Account Type" not in df.columns:
             df["Account Type"] = "Unknown"
         df["Account Type"] = df["Account Type"].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
@@ -116,21 +119,59 @@ def load_default_excluded() -> list:
         return []
 
 
+NO_SUB = "(no subcategory)"
+
+
+def _month_range(df: pd.DataFrame) -> pd.PeriodIndex:
+    """Every month from the earliest to the latest transaction in df, with no gaps."""
+    return pd.period_range(df["Date"].min().to_period("M"), df["Date"].max().to_period("M"), freq="M")
+
+
+def _monthly_net(d: pd.DataFrame, months: pd.PeriodIndex, column: str) -> pd.DataFrame:
+    """Net money per month x <column> value, with money out positive and money in negative (the
+    opposite of the CSV's sign). Rows: Month (pandas Period), <column>, Amount, with 0 where
+    nothing happened."""
+    g = (-d["Amount"]).groupby([d["Date"].dt.to_period("M"), d[column]]).sum().unstack(fill_value=0.0)
+    g = g.reindex(months, fill_value=0.0)
+    g.index.name = "Month"
+    return g.stack().rename("Amount").reset_index()
+
+
 def monthly_by_type(df: pd.DataFrame):
     """Net money per Type per month over ALL the data, leaving out Type "Transfer".
-    Money out counts as positive and money in as negative (the opposite of the CSV's sign),
-    so the amounts of all Types in a month add up to minus that month's net. Returns (months, long): months is every month (pandas
-    Period) from the earliest to the latest transaction with no gaps, and long has Month,
-    Type, Amount rows for every month x Type, with 0 where nothing happened."""
-    months = pd.period_range(df["Date"].min().to_period("M"), df["Date"].max().to_period("M"), freq="M")
+    Money out counts as positive and money in as negative, so the amounts of all Types in a
+    month add up to minus that month's net. Returns (months, long): months is every month
+    (pandas Period) from the earliest to the latest transaction with no gaps, and long has
+    Month, Type, Amount rows for every month x Type."""
+    months = _month_range(df)
     d = df[df["Type"] != "Transfer"]
     if d.empty:
         return months, pd.DataFrame(columns=["Month", "Type", "Amount"])
-    g = (-d["Amount"]).groupby([d["Date"].dt.to_period("M"), d["Type"]]).sum().unstack(fill_value=0.0)
-    g = g.reindex(months, fill_value=0.0)
-    g.index.name = "Month"
-    long = g.stack().rename("Amount").reset_index()
-    return months, long
+    return months, _monthly_net(d, months, "Type")
+
+
+def monthly_by_subcategory(df: pd.DataFrame, category: str):
+    """Like monthly_by_type, but for one category split by Subcategory (entries without one
+    are grouped as NO_SUB). Uses all the data, and Transfers are not left out, so the
+    months match the Monthly tab. Returns (months, long) with Month, Subcategory, Amount."""
+    months = _month_range(df)
+    d = df[df["Type"] == category]
+    if d.empty:
+        return months, pd.DataFrame(columns=["Month", "Subcategory", "Amount"])
+    d = d.assign(Subcategory=d["Subcategory"].where(d["Subcategory"] != "", NO_SUB))
+    return months, _monthly_net(d, months, "Subcategory")
+
+
+def sub_colors(subs: list) -> list:
+    """One color per subcategory, in order. Entries with no subcategory are gray."""
+    out, i = [], 0
+    for s in subs:
+        if s == NO_SUB:
+            out.append("#9aa0a6")
+        else:
+            out.append(PALETTE[i % len(PALETTE)])
+            i += 1
+    return out
 
 
 def fmt_money(x: float) -> str:
@@ -150,7 +191,7 @@ def render_overview(view: pd.DataFrame):
     m3.metric("Net", fmt_money(net))
     st.caption(f"{len(view):,} transactions. Money in/out/net leave out Transfers.")
     st.dataframe(
-        view[["Date", "Description", "Type", "Amount", "Account Type", "Section"]],
+        view[["Date", "Description", "Type", "Subcategory", "Amount", "Account Type", "Section"]],
         hide_index=True,
         column_config={"Date": st.column_config.DateColumn(format="YYYY-MM-DD"), "Amount": MONEY},
     )
@@ -201,6 +242,53 @@ PALETTE = ["#1f77b4", "#aec7e8", "#ff7f0e", "#ffbb78", "#2ca02c", "#98df8a", "#d
            "#bcbd22", "#dbdb8d", "#17becf", "#9edae5"]
 
 
+def _monthly_charts(months, long: pd.DataFrame, col: str, colors: dict, noun: str, key: str,
+                    excluded=frozenset()):
+    """Shared by the two Monthly tabs: a box to turn items on or off, a month-range slider, then a
+    stacked bar chart and a line chart. 'long' has Month, <col>, Amount; 'colors' maps each
+    <col> value to a color; 'excluded' holds lowercase names that start switched off; 'key'
+    keeps each tab's widgets separate."""
+    ranked = long.groupby(col)["Amount"].apply(lambda s: s.abs().sum()).sort_values(ascending=False).index.tolist()
+    off = [v for v in ranked if v.lower() in excluded]
+    # The key includes the exclusion list, so editing default_excluded.json resets the selection
+    chosen = st.multiselect(f"{noun.capitalize()} shown (turn {noun} on or off)", ranked,
+                            default=[v for v in ranked if v not in off],
+                            key=f"{key}_shown_" + "|".join(sorted(excluded)))
+    if off:
+        st.caption("Off by default (add them in the box above): " + ", ".join(off))
+
+    keys = [str(p) for p in months]
+    show_month = lambda s: pd.Period(s, "M").strftime("%b %Y")
+    if len(keys) > 1:
+        first = keys[max(0, len(keys) - 12)]  # default window: the latest 12 months
+        lo, hi = st.select_slider("Months shown (drag the left handle back to scroll to earlier months)",
+                                  options=keys, value=(first, keys[-1]), format_func=show_month,
+                                  key=f"{key}_window")
+    else:
+        lo = hi = keys[0]
+    window = [p for p in months if lo <= str(p) <= hi]
+    labels = [p.strftime("%b %Y") for p in window]
+
+    if not chosen:
+        st.info(f"Select at least one of the {noun} to show.")
+        return
+    data = long[long["Month"].isin(window) & long[col].isin(chosen)].copy()
+    data["Label"] = data["Month"].map(lambda p: p.strftime("%b %Y"))
+    data = data[["Label", col, "Amount"]]  # plain columns only (Period dtype can't be charted)
+
+    color = alt.Color(f"{col}:N", legend=alt.Legend(title=col),
+                      scale=alt.Scale(domain=chosen, range=[colors[v] for v in chosen]))
+    x = alt.X("Label:O", sort=labels, title=None, axis=alt.Axis(labelAngle=-45))
+    y = alt.Y("Amount:Q", title="Amount ($)")
+    tip = [alt.Tooltip("Label:O", title="Month"), alt.Tooltip(f"{col}:N"),
+           alt.Tooltip("Amount:Q", format="$,.2f")]
+    st.subheader(f"Stacked by {col}")
+    st.altair_chart(alt.Chart(data).mark_bar().encode(x=x, y=y, color=color, tooltip=tip).properties(height=340))
+    st.subheader(f"Trend by {col}")
+    st.altair_chart(alt.Chart(data).mark_line(point=True).encode(x=x, y=y, color=color, tooltip=tip)
+                    .properties(height=340))
+
+
 def render_monthly(df: pd.DataFrame):
     """Stacked bar and multi-line charts of net money per Type per month (money out positive,
     money in negative). Uses all saved data (not the period chosen above); a range slider
@@ -211,50 +299,43 @@ def render_monthly(df: pd.DataFrame):
     if long.empty:
         st.info("No transactions in the saved data (other than Transfers).")
         return
-
     # Stable color per Type for any on/off combination
     all_types = sorted(t for t in df["Type"].unique() if t != "Transfer")
     color_of = {t: PALETTE[i % len(PALETTE)] for i, t in enumerate(all_types)}
-
-    ranked = long.groupby("Type")["Amount"].apply(lambda s: s.abs().sum()).sort_values(ascending=False).index.tolist()
     excluded = {t.lower() for t in load_default_excluded()}
-    off = [t for t in ranked if t.lower() in excluded]
-    # The key includes the exclusion list, so editing default_excluded.json resets the selection
-    chosen = st.multiselect("Types shown (turn types on or off)", ranked,
-                            default=[t for t in ranked if t not in off],
-                            key="monthly_types_" + "|".join(sorted(excluded)))
-    if off:
-        st.caption("Off by default (add them in the box above): " + ", ".join(off))
+    _monthly_charts(months, long, "Type", color_of, "types", "monthly", excluded)
 
-    keys = [str(p) for p in months]
-    show_month = lambda s: pd.Period(s, "M").strftime("%b %Y")
-    if len(keys) > 1:
-        first = keys[max(0, len(keys) - 12)]  # default window: the latest 12 months
-        lo, hi = st.select_slider("Months shown (drag the left handle back to scroll to earlier months)",
-                                  options=keys, value=(first, keys[-1]), format_func=show_month)
-    else:
-        lo = hi = keys[0]
-    window = [p for p in months if lo <= str(p) <= hi]
-    labels = [p.strftime("%b %Y") for p in window]
 
-    if not chosen:
-        st.info("Select at least one type to show.")
+def render_monthly_subcategories(df: pd.DataFrame):
+    """The Monthly view for one category, split by its subcategories."""
+    st.caption("Uses all saved data, not the period selected above. Money out is positive and money in "
+               "is negative. Entries without a subcategory show as '(no subcategory)'. Unlike the other "
+               "tabs, Transfers can be picked here.")
+    ranked = df.groupby("Type")["Amount"].apply(lambda s: s.abs().sum()).sort_values(ascending=False).index.tolist()
+    with_subs = set(df.loc[df["Subcategory"] != "", "Type"])
+    options = [c for c in ranked if c in with_subs] + [c for c in ranked if c not in with_subs]  # categories that have subcategories first
+    category = st.selectbox("Category", options, key="msub_category")
+    months, long = monthly_by_subcategory(df, category)
+    if long.empty:
+        st.info("No transactions in this category.")
         return
-    data = long[long["Month"].isin(window) & long["Type"].isin(chosen)].copy()
-    data["Label"] = data["Month"].map(lambda p: p.strftime("%b %Y"))
-    data = data[["Label", "Type", "Amount"]]  # plain columns only (Period dtype can't be charted)
+    subs = long.groupby("Subcategory")["Amount"].apply(lambda s: s.abs().sum()).sort_values(ascending=False).index.tolist()
+    if subs == [NO_SUB]:
+        st.caption("None of this category's entries have a subcategory yet.")
+    colors = dict(zip(subs, sub_colors(subs)))  # stable per category for any on/off combination
+    _monthly_charts(months, long, "Subcategory", colors, "subcategories", f"msub_{category}")
 
-    color = alt.Color("Type:N", legend=alt.Legend(title="Type"),
-                      scale=alt.Scale(domain=chosen, range=[color_of[t] for t in chosen]))
-    x = alt.X("Label:O", sort=labels, title=None, axis=alt.Axis(labelAngle=-45))
-    y = alt.Y("Amount:Q", title="Amount ($)")
-    tip = [alt.Tooltip("Label:O", title="Month"), alt.Tooltip("Type:N"),
-           alt.Tooltip("Amount:Q", format="$,.2f")]
-    st.subheader("Stacked by Type")
-    st.altair_chart(alt.Chart(data).mark_bar().encode(x=x, y=y, color=color, tooltip=tip).properties(height=340))
-    st.subheader("Trend by Type")
-    st.altair_chart(alt.Chart(data).mark_line(point=True).encode(x=x, y=y, color=color, tooltip=tip)
-                    .properties(height=340))
+    missing = df[(df["Type"] == category) & (df["Subcategory"] == "")].sort_values("Date")
+    if not missing.empty:
+        st.subheader(f"Entries with no subcategory ({len(missing):,})")
+        st.caption("All saved data, amounts as in the CSV. To give these a subcategory, add keyword rules "
+                   f"like \"keyword\": \"{category}/Name\" to config/category_rules.json, then re-upload "
+                   "and re-save the statement.")
+        st.dataframe(
+            missing[["Date", "Description", "Amount", "Account Type"]],
+            hide_index=True,
+            column_config={"Date": st.column_config.DateColumn(format="YYYY-MM-DD"), "Amount": MONEY},
+        )
 
 
 def _reset_period():
@@ -313,10 +394,12 @@ def render():
 
     view = filter_period(df, start, end).sort_values("Date")
     st.subheader(label)
-    tab_overview, tab_by_type, tab_monthly = st.tabs(["Overview", "By Type", "Monthly"])
+    tab_overview, tab_by_type, tab_monthly, tab_subs = st.tabs(["Overview", "By Type", "Monthly", "Monthly Subcategories"])
     with tab_overview:
         render_overview(view)
     with tab_by_type:
         render_by_type(view)
     with tab_monthly:
         render_monthly(df)
+    with tab_subs:
+        render_monthly_subcategories(df)

@@ -6,11 +6,12 @@ A local [Streamlit](https://streamlit.io) app that turns your Bank of America st
 
 ## Features
 
-- **Convert statements:** upload one or more text-based BofA statement PDFs (checking, savings, or credit card). Transactions are parsed into a table with Date, Description, Type, Amount, Section, Account Type, and Source File.
+- **Convert statements:** upload one or more text-based BofA statement PDFs (checking, savings, or credit card). Transactions are parsed into a table with Date, Description, Type, Subcategory, Amount, Account Type, Section, and Source File.
 - **Smart categorization:** the first time you see an unfamiliar merchant, the app asks you to categorize it. Save it as a keyword rule (e.g. `chipotle` → `Eating Out`) and every matching transaction, now and in future statements, is categorized automatically. Or apply a choice to just one transaction.
+- **Optional subcategories:** split a category further, such as `Travel` into `Amtrak`, `Uber`, and `SmartTrip`. A rule can point at `Travel/Amtrak`, and the table keeps the category in **Type** and the rest in **Subcategory**. Subcategories are never required.
 - **Account detection:** each statement is matched to one of your accounts using the last 4 digits of the account number printed on it.
 - **Save to disk:** save your statements and the combined CSV into the project's `storage/` folder. CSVs are named by the date range they cover, like `2024-01-05_to_2024-03-14.csv`.
-- **Analysis tab:** reads every saved CSV and shows an overview, a spending breakdown by Type, and a monthly trend, with a date range picker.
+- **Analysis tab:** reads every saved CSV and shows an overview, a spending breakdown by Type, a monthly trend, and a monthly view of any category split by its subcategories. A date range, month, or year picker controls all but the two monthly tabs, which use all saved data.
 
 ## Limitations
 
@@ -112,24 +113,54 @@ If the app can't match a statement, it shows a warning listing the last-4 number
 
 ### `categories.json`: your categories
 
-A list of category names. The order here is the order in the dropdown.
+Each category, with its optional subcategories. The order here is the order in the dropdown. Use `[]` for a category with no subcategories.
 
 ```json
-["Housing", "Groceries", "Eating Out", "Travel", "Utilities", "Income", "Transfer", "Other"]
+{
+  "Housing": [],
+  "Groceries": [],
+  "Eating Out": [],
+  "Travel": ["Amtrak", "Uber", "SmartTrip"],
+  "Utilities": ["Gas", "Electric"],
+  "Income": [],
+  "Transfer": [],
+  "Other": []
+}
 ```
+
+A plain list of category names (`["Housing", "Groceries", ...]`) still works too. Names can't contain a `/`, because that separates a category from its subcategory.
 
 **Keep a category named exactly `Transfer`.** The Analysis tab leaves transfers out of money in/out so that moving money between your own accounts, or paying a credit card from checking, isn't counted twice. You'll probably want an `Income` category too.
 
 ### `category_rules.json`: keyword rules
 
-Created and updated by the app when you save a rule, so you normally never edit it by hand. It maps a lowercase keyword to a category:
+Created and updated by the app when you save a rule, but you can also edit it by hand. It maps a lowercase keyword to a category, or to `Category/Subcategory`:
 
 ```json
 {
-  "amtrak": "Travel",
+  "amtrak mobile": "Travel/Amtrak",
+  "columbia gas of virginia bill payment": "Utilities/Gas",
   "chipotle": "Eating Out"
 }
 ```
+
+Rule changes apply to statements as you convert them. To apply them to CSVs you've already saved, run `recategorize.sh` (see below).
+
+### Re-applying rules to saved CSVs
+
+After you add or change a rule in `category_rules.json`, run this from the project root in Git Bash terminal to update every CSV in `storage/parsed-data/`:
+
+```bash
+./recategorize.sh --dry-run    # preview what would change, writes nothing
+./recategorize.sh              # apply the changes
+```
+
+- Every row whose description matches a rule gets that rule's Type and Subcategory. If several rules match, the longest keyword wins, same as in the app.
+- Rows that match no rule are left alone, so removing a rule doesn't undo past categorizations.
+- Rows that do match a rule are overwritten, **including ones you edited by hand** in the table or categorized as "this entry only". Use `--dry-run` first to check.
+- Before changing a CSV, the script copies the original to `storage/parsed-data-backups/<timestamp>/`.
+- It warns about rules that point at a category or subcategory missing from `categories.json`, which usually means a typo.
+- On Windows, run it from Git Bash or WSL. It uses `.venv` if present, otherwise the Python on your PATH (set `PYTHON=/path/to/python` to override).
 
 Matching is case-insensitive and checks whether the keyword appears anywhere in the transaction description. If several rules match, the longest keyword wins (so `uber eats` beats `uber`). You can edit or delete rules from the **Manage saved rules** section in the app.
 
@@ -145,8 +176,8 @@ A list of Types that start switched off on the Analysis tab's Monthly view (for 
 
 1. Download your statement PDFs from Bank of America.
 2. Open the **Convert statements** tab and upload them.
-3. Categorize any unrecognized transactions when the app asks. Choose a category, then pick **All entries containing a keyword (saves a rule)** or **This entry only**. Edit the suggested keyword if you like.
-4. Check the table. You can fix a Type or Account Type directly in it. Edits made in the table affect the CSV only and don't create rules.
+3. Categorize any unrecognized transactions when the app asks. Choose a category (or a `Category/Subcategory`; to add a new one, type `Name` or `Category/Name`), then pick **All entries containing a keyword (saves a rule)** or **This entry only**. Edit the suggested keyword if you like.
+4. Check the table. You can fix a Type, Subcategory, or Account Type directly in it. Edits made in the table affect the CSV only and don't create rules.
 5. Click **Save Statements**, **Save CSV**, or **Save Both**.
 6. Open the **Analysis** tab to explore everything you've saved.
 
@@ -165,8 +196,10 @@ Amounts below zero are money out; amounts above zero are money in.
 ├── scripts/
 │   ├── app.py           # PDF parsing, categorization, and the Convert tab
 │   ├── analysis.py      # Analysis tab (reads saved CSVs)
+│   ├── categories.py    # categories, subcategories and keyword rules
 │   ├── storage.py       # saving statements and CSVs
 │   └── txn_keys.py      # stable per-transaction identity
+├── recategorize.sh      # re-apply keyword rules to your saved CSVs
 ├── config/              # *.example.json templates (your copies are git-ignored)
 ├── storage/             # created on first save; git-ignored
 │   ├── bank-statements/ # saved PDFs

@@ -2,13 +2,16 @@ import io
 import json
 import re
 from datetime import datetime
-from pathlib import Path
 
 import pandas as pd
 import pdfplumber
 import streamlit as st
 
 from analysis import render as render_analysis
+from categories import (
+    CONFIG_DIR, UNCAT, all_subcategories, clean_label, label_list, load_categories, load_rules,
+    match_rule, merge_extras, parse_new_label, save_rules, split_label, subcategory_mismatches,
+)
 from storage import save_csv, save_statements
 from txn_keys import row_keys
 
@@ -170,33 +173,12 @@ def extract_text(file) -> str:
         return "\n".join((p.extract_text() or "") for p in pdf.pages)
 
 
-CONFIG_DIR = Path(__file__).parent.parent / "config"
-RULES_FILE = CONFIG_DIR / "category_rules.json"
-UNCAT = "Uncategorized"
 NEW_OPT = "➕ New category…"
-CATEGORIES_FILE = CONFIG_DIR / "categories.json"
 
 ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
 UNKNOWN_ACCOUNT = "Unknown"
 
 PREFIX = re.compile(r"^(checkcard|purchase|pos|debit card|recurring)\s+", re.I)
-
-
-def load_categories() -> list:
-    """Category list from categories.json (a JSON array of strings; order is kept)."""
-    try:
-        with open(CATEGORIES_FILE) as f:
-            data = json.load(f)
-        seen, out = set(), []
-        for c in data:
-            c = str(c).strip()
-            if c and c not in seen:
-                seen.add(c)
-                out.append(c)
-        return out
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
-        st.warning("config/categories.json is missing or invalid; only categories from saved rules will be offered.")
-        return []
 
 
 def load_accounts() -> list:
@@ -236,28 +218,6 @@ def detect_account(text: str, accounts) -> tuple:
         if last4 in by_last4:
             return by_last4[last4], found
     return UNKNOWN_ACCOUNT, found
-
-
-def load_rules() -> dict:
-    try:
-        with open(RULES_FILE) as f:
-            data = json.load(f)
-        return {str(k).strip().lower(): v for k, v in data.items() if str(k).strip()}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-def save_rules(rules: dict):
-    CONFIG_DIR.mkdir(exist_ok=True)
-    with open(RULES_FILE, "w") as f:
-        json.dump(dict(sorted(rules.items())), f, indent=2)
-
-
-def match_rule(desc: str, rules: dict):
-    """Longest matching keyword wins (so 'uber eats' beats 'uber')."""
-    d = desc.lower()
-    hits = [k for k in rules if k in d]
-    return rules[max(hits, key=len)] if hits else None
 
 
 def suggest_keyword(desc: str) -> str:
@@ -333,13 +293,13 @@ with tab_convert:
         if not result.empty:
             result = result.sort_values("Date").reset_index(drop=True)
             keys = row_keys(result)  # stable per-transaction identity (not row position)
-            result.insert(
-                2, "Type",
-                [ss.overrides.get(keys[i]) or match_rule(d, rules) or UNCAT for i, d in result["Description"].items()],
-            )
-            base_cats = load_categories()
-            extras = sorted((set(rules.values()) | set(ss.custom_cats)) - set(base_cats))
-            cats = base_cats + extras
+            labels = [ss.overrides.get(keys[i]) or match_rule(d, rules) or UNCAT
+                      for i, d in result["Description"].items()]
+            result.insert(2, "Type", [split_label(l)[0] for l in labels])
+            result.insert(3, "Subcategory", [split_label(l)[1] or None for l in labels])  # None = no subcategory (blank cell)
+            # Selectable categories: categories.json plus anything used by saved rules / one-off choices
+            cmap = merge_extras(load_categories(), list(rules.values()) + ss.custom_cats)
+            label_options = label_list(cmap)
 
             # ---- Categorize unknown entries one at a time ----
             pending = [i for i in result.index[result["Type"] == UNCAT] if keys[i] not in ss.skipped]
@@ -351,8 +311,11 @@ with tab_convert:
                     st.subheader(f"Categorize ({len(pending)} uncategorized remaining)")
                     st.markdown(f"**{row['Description']}**  \n{date_str} · ${row['Amount']:,.2f} · {row['Section']}")
                     with st.form(f"cat_form_{i}"):
-                        choice = st.selectbox("Category", cats + [NEW_OPT], index=None, placeholder="Choose a category…")
-                        new_cat = st.text_input("New category name (only used if '➕ New category…' is selected)")
+                        choice = st.selectbox("Category", label_options + [NEW_OPT], index=None, placeholder="Choose a category…")
+                        new_cat = st.text_input(
+                            "New category name (only used if '➕ New category…' is selected)",
+                            help="Use Category or Category/Subcategory, e.g. Lyft or Travel/Lyft.",
+                        )
                         scope = st.radio(
                             "Apply to",
                             ["All entries containing a keyword (saves a rule)", "This entry only"],
@@ -369,11 +332,14 @@ with tab_convert:
                         ss.skipped.add(keys[i])
                         st.rerun()
                     if save:
-                        cat = new_cat.strip() if choice == NEW_OPT else choice
+                        if choice == NEW_OPT:
+                            cat, cat_error = parse_new_label(new_cat, cmap)
+                        else:
+                            cat, cat_error = choice, (None if choice else "Please choose or enter a category.")
                         kw = keyword.strip().lower()
                         use_rule = scope.startswith("All")
-                        if not cat:
-                            st.error("Please choose or enter a category.")
+                        if cat_error:
+                            st.error(cat_error)
                         elif use_rule and (not kw or kw not in row["Description"].lower()):
                             st.error("The keyword must be non-empty and appear in this entry's description.")
                         else:
@@ -397,11 +363,17 @@ with tab_convert:
                 use_container_width=True,
                 num_rows="dynamic",
                 column_config={
-                    "Type": st.column_config.SelectboxColumn(options=cats + [UNCAT]),
+                    "Type": st.column_config.SelectboxColumn(options=list(cmap) + [UNCAT]),
+                    "Subcategory": st.column_config.SelectboxColumn(options=all_subcategories(cmap)),
                     "Account Type": st.column_config.SelectboxColumn(options=accounts + [UNKNOWN_ACCOUNT]),
                 },
             )
-            st.caption("Edits to Type in this table affect the CSV only; use the form above to save rules.")
+            st.caption("Edits to Type or Subcategory in this table affect the CSV only; use the form above to save rules.")
+            bad_pairs, bad_rows = subcategory_mismatches(edited, cmap)
+            if bad_rows:
+                shown = ", ".join(f"{t}/{s}" for t, s in bad_pairs[:5])
+                st.warning(f"{bad_rows} row(s) have a Subcategory that isn't listed under their Type "
+                           f"(e.g. {shown}). They'll be saved as they are.")
 
             # ---- Save buttons ----
             statement_data = [(f.name, f.getvalue()) for f in files]
@@ -422,12 +394,16 @@ with tab_convert:
         edited_rules = st.data_editor(rules_df, num_rows="dynamic", key="rules_editor", use_container_width=True)
         if st.button("Save rule changes"):
             new_rules = {
-                str(k).strip().lower(): str(v).strip()
+                str(k).strip().lower(): clean_label(v)
                 for k, v in zip(edited_rules["Keyword"], edited_rules["Category"])
-                if pd.notna(k) and pd.notna(v) and str(k).strip() and str(v).strip()
+                if pd.notna(k) and pd.notna(v) and str(k).strip() and clean_label(v)
             }
-            save_rules(new_rules)
-            st.rerun()
+            too_deep = [v for v in new_rules.values() if "/" in split_label(v)[1]]
+            if too_deep:
+                st.error(f"Use at most one '/' (Category/Subcategory). Fix: {', '.join(sorted(set(too_deep)))}")
+            else:
+                save_rules(new_rules)
+                st.rerun()
 
 with tab_analysis:
     render_analysis()
